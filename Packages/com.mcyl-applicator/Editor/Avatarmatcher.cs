@@ -33,18 +33,28 @@ public class Avatarmatcher : EditorWindow
             var refanim = Reference_Avatar.GetComponent<Animator>();
             var taranim = Target_Avatar.GetComponent<Animator>();
 
+            if (refanim == null || taranim == null)
+            {
+                Debug.LogError("[Avatar_Matcher] 两个 Avatar 都必须挂有 Animator 组件。");
+                return;
+            }
+
+            Undo.RecordObject(Target_Avatar.transform, "Avatar Matcher");
             Target_Avatar.transform.localScale = Reference_Avatar.transform.localScale;
             Target_Avatar.transform.position = Reference_Avatar.transform.position;
             Target_Avatar.transform.rotation = Reference_Avatar.transform.rotation;
 
-            for(int x = 0; x < 55; x++)
+            // 把「Animator_Avatar」的骨骼姿势套到「Bugged_Avatar」上（LastBone 不是真实骨骼，排除）
+            for(int x = 0; x < (int)HumanBodyBones.LastBone; x++)
             {
-                if (refanim.GetBoneTransform((HumanBodyBones)x) != null)
-                {
-                    Debug.Log((HumanBodyBones)x);
-                    refanim.GetBoneTransform((HumanBodyBones)x).gameObject.transform.localPosition = taranim.GetBoneTransform((HumanBodyBones)x).gameObject.transform.localPosition;
-                    refanim.GetBoneTransform((HumanBodyBones)x).gameObject.transform.localRotation = taranim.GetBoneTransform((HumanBodyBones)x).gameObject.transform.localRotation;
-                }
+                var refBone = refanim.GetBoneTransform((HumanBodyBones)x);
+                var tarBone = taranim.GetBoneTransform((HumanBodyBones)x);
+
+                if (refBone == null || tarBone == null) continue;
+
+                Undo.RecordObject(refBone, "Avatar Matcher Bone");
+                refBone.localPosition = tarBone.localPosition;
+                refBone.localRotation = tarBone.localRotation;
             }
         }
     }

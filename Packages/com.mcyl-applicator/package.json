@@ -1,24 +1,16 @@
 {
   "name": "com.mcyl-applicator",
-  "displayName": "com.mcyl-applicator",
-  "version": "0.0.1",
-  "description": "\u7b80\u5355\u5de5\u5177",
-  "gitDependencies": {},
+  "displayName": "Mcyl Applicator",
+  "version": "0.0.2",
+  "description": "mcyl 的 VRChat 头像工具集：NDMF 缩放/阴影开关插件，以及若干编辑器工具窗口。",
   "vpmDependencies": {
-    "com.vrchat.avatars": "3.10.4"
+    "com.vrchat.avatars": ">=3.7.0",
+    "nadena.dev.ndmf": "^1.13.1"
   },
   "author": {
     "name": "mcyl",
     "email": "2781616047@qq.com",
     "url": ""
   },
-  "legacyFolders": {},
-  "legacyFiles": {},
-  "localPath": "D:\\mods\\vpm\\mcyl_Applicator\\Packages\\com.mcyl-applicator",
-  "unity": "2022.3",
-  "dependencies": {
-    "nadena.dev.ndmf": "",
-    "com.vrchat.base": "3.10.0",
-    "com.vrchat.avatars": "3.10.0"
-  }
+  "unity": "2022.3"
 }

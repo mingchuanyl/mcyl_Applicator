@@ -3,164 +3,263 @@ using UnityEditor;
 using UnityEditor.Animations;
 using UnityEngine;
 using VRC.SDK3.Avatars.Components;
-using VRC.SDK3.Avatars.ScriptableObjects; // 修复：添加 VRC 参数所需的命名空间
+using VRC.SDK3.Avatars.ScriptableObjects;
 using nadena.dev.ndmf;
-using MyCustomPlugins; // 替换为你的命名空间
 
 // 注册 NDMF 插件
-[assembly: ExportsPlugin(typeof(ShadowTogglePlugin))]
+[assembly: ExportsPlugin(typeof(VRCNDMFPlugins.ShadowTogglePlugin))]
 
-namespace MyCustomPlugins
+namespace VRCNDMFPlugins
 {
+    /// <summary>
+    /// 根据 Avatar 根节点上的 ShadowToggleConfig，生成「阴影开关」参数 + FX 层。
+    ///
+    /// 重要：本插件只在构建期修改「构建用的副本」——
+    ///   * FX Controller 先 Object.Instantiate 克隆，再挂回 descriptor 的副本；
+    ///   * VRCExpressionParameters 同样克隆后再改；
+    ///   * 生成的 clip 用 ctx.AssetSaver 注册，随本次构建一起打包。
+    /// 因此源工程里的 .controller / 表达式参数资产在上传或退出后保持原样，不会被写脏。
+    /// </summary>
     public class ShadowTogglePlugin : Plugin<ShadowTogglePlugin>
     {
-        public override string QualifiedName => "com.yourname.shadowtoggle";
+        public override string QualifiedName => "com.mcyl.applicator.shadowtoggle";
         public override string DisplayName => "Auto Shadow Toggle Generator";
+
+        private const string ShadowPropertyName = "_UseShadow";
+        private const string LayerPrefix = "ShadowToggle_";
+        private const int ExpressionParameterBudgetBits = 256;
 
         protected override void Configure()
         {
-            // 在 Generating 阶段执行，此时可以安全地生成和注入动画
-            InPhase(BuildPhase.Generating).Run("Generate Shadow Toggle", ctx =>
+            // 改动画机属于 Transforming 阶段（动画服务所在阶段），不是 Generating。
+            InPhase(BuildPhase.Transforming).Run("Generate Shadow Toggle", ctx =>
             {
-                var config = ctx.AvatarRootObject.GetComponent<ShadowToggleConfig>();
-                if (config == null) return; // 如果模型没有挂载配置组件，则跳过
+                var root = ctx.AvatarRootObject;
 
-                var descriptor = ctx.AvatarRootObject.GetComponent<VRCAvatarDescriptor>();
-                if (descriptor == null) return;
+                var config = root.GetComponent<ShadowToggleConfig>();
+                if (config == null) return; // 模型没挂配置组件，跳过
 
-                // 1. 获取 FX Controller
-                AnimatorController fxController = GetFXController(descriptor);
-                if (fxController == null)
+                try
                 {
-                    Debug.LogWarning("[ShadowToggle] 未找到有效的 FX Controller，跳过生成。");
-                    return;
-                }
+                    var descriptor = root.GetComponent<VRCAvatarDescriptor>();
+                    if (descriptor == null) return;
 
-                // 2. 创建开/关的动画片段 (AnimationClip)
-                AnimationClip clipOn = new AnimationClip { name = $"Shadow_ON_{config.parameterName}" };
-                AnimationClip clipOff = new AnimationClip { name = $"Shadow_OFF_{config.parameterName}" };
-
-                // 3. 遍历模型下所有 Renderer 并寻找带有 _UseShadow 的材质
-                var renderers = ctx.AvatarRootObject.GetComponentsInChildren<Renderer>(true);
-                bool hasAnyShadowMaterial = false;
-
-                foreach (var renderer in renderers)
-                {
-                    // 计算相对路径
-                    var path = AnimationUtility.CalculateTransformPath(renderer.transform, ctx.AvatarRootObject.transform);
-                    var materials = renderer.sharedMaterials;
-
-                    for (int i = 0; i < materials.Length; i++)
+                    if (string.IsNullOrWhiteSpace(config.parameterName))
                     {
-                        var mat = materials[i];
-                        if (mat != null && mat.HasProperty("_UseShadow"))
-                        {
-                            hasAnyShadowMaterial = true;
-                            // Unity Animation 系统中，多材质插槽的属性绑定后缀为 [索引]
-                            string propName = i == 0 ? "material._UseShadow" : $"material[{i}]._UseShadow";
-
-                            var binding = EditorCurveBinding.FloatCurve(path, renderer.GetType(), propName);
-
-                            // VRChat 动画建议使用两帧来确保稳定触发
-                            AnimationCurve curveOn = new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(1f / 60f, 1f));
-                            AnimationCurve curveOff = new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(1f / 60f, 0f));
-
-                            AnimationUtility.SetEditorCurve(clipOn, binding, curveOn);
-                            AnimationUtility.SetEditorCurve(clipOff, binding, curveOff);
-                        }
+                        Debug.LogWarning("[ShadowToggle] 参数名为空，已跳过生成。");
+                        return;
                     }
-                }
 
-                if (!hasAnyShadowMaterial)
+                    // ---------- 1. 克隆 FX Controller（绝不写用户的源资产） ----------
+                    var fx = CloneFxController(descriptor, ctx);
+                    if (fx == null)
+                    {
+                        Debug.LogWarning("[ShadowToggle] 未找到有效的 FX Controller，跳过生成。");
+                        return;
+                    }
+
+                    // ---------- 2. 收集需要驱动的材质属性，生成开关 clip ----------
+                    var clipOn = new AnimationClip { name = $"Shadow_ON_{config.parameterName}" };
+                    var clipOff = new AnimationClip { name = $"Shadow_OFF_{config.parameterName}" };
+
+                    if (!BuildShadowClips(root, clipOn, clipOff))
+                    {
+                        Debug.Log("[ShadowToggle] 模型中未找到包含 _UseShadow 属性的材质，不进行修改。");
+                        return;
+                    }
+
+                    ctx.AssetSaver.SaveAsset(clipOn);
+                    ctx.AssetSaver.SaveAsset(clipOff);
+
+                    // ---------- 3. 写入参数 + 层 ----------
+                    InjectIntoAnimator(fx, config, clipOn, clipOff);
+
+                    // ---------- 4. 表达式参数（克隆后写，并检查 256 bit 预算） ----------
+                    InjectIntoVRCParameters(descriptor, config, ctx);
+                }
+                finally
                 {
-                    Debug.Log("[ShadowToggle] 模型中未找到包含 _UseShadow 属性的材质，不进行修改。");
-                    return;
+                    // 配置组件用完即删，避免残留在 Avatar 上（虽然 INDMFEditorOnly 也会被剥离）
+                    if (config != null) Object.DestroyImmediate(config);
                 }
-
-                // 修复：删除了原本错误的 ctx.AssetRegistry.RegisterAsset 代码
-                // 动画片段直接赋值给状态机后，NDMF 和 VRCSDK 会自动在构建时持久化它们。
-
-                // 4. 注入到 FX Controller 动画机中
-                InjectIntoAnimator(ctx, fxController, config, clipOn, clipOff);
-                
-                // 5. 自动将参数注入到 VRC Expressions Parameters 中
-                InjectIntoVRCParameters(descriptor, config);
             });
         }
 
-        private AnimatorController GetFXController(VRCAvatarDescriptor descriptor)
+        /// <summary>
+        /// 把 descriptor 上的 FX 层换成构建期克隆体；返回 null 表示没有可用的 FX 动画机。
+        /// </summary>
+        private static AnimatorController CloneFxController(VRCAvatarDescriptor descriptor, BuildContext ctx)
         {
-            foreach (var layer in descriptor.baseAnimationLayers)
+            var layers = descriptor.baseAnimationLayers;
+            int fxIndex = -1;
+
+            for (int i = 0; i < layers.Length; i++)
             {
-                if (layer.type == VRCAvatarDescriptor.AnimLayerType.FX && layer.animatorController != null)
+                if (layers[i].type == VRCAvatarDescriptor.AnimLayerType.FX)
                 {
-                    return layer.animatorController as AnimatorController;
+                    fxIndex = i;
+                    break;
                 }
             }
-            return null;
+
+            if (fxIndex < 0) return null;
+
+            var source = layers[fxIndex].animatorController as AnimatorController;
+            if (source == null) return null;
+
+            var clone = Object.Instantiate(source);
+            clone.name = source.name + " (ShadowToggle Build)";
+
+            var layer = layers[fxIndex];
+            layer.animatorController = clone;
+            layer.isDefault = false;
+            layers[fxIndex] = layer;
+            descriptor.baseAnimationLayers = layers;
+
+            ctx.AssetSaver.SaveAsset(clone);
+            return clone;
         }
 
-        private void InjectIntoAnimator(BuildContext ctx, AnimatorController fx, ShadowToggleConfig config, AnimationClip on, AnimationClip off)
+        /// <summary>
+        /// 为每个带 _UseShadow 的材质生成开/关曲线。返回 false 表示没有任何可驱动的材质。
+        /// </summary>
+        private static bool BuildShadowClips(GameObject root, AnimationClip clipOn, AnimationClip clipOff)
+        {
+            bool hasAnyShadowMaterial = false;
+            var renderers = root.GetComponentsInChildren<Renderer>(true);
+
+            foreach (var renderer in renderers)
+            {
+                var path = AnimationUtility.CalculateTransformPath(renderer.transform, root.transform);
+                var materials = renderer.sharedMaterials;
+
+                for (int i = 0; i < materials.Length; i++)
+                {
+                    var mat = materials[i];
+                    if (mat == null || !mat.HasProperty(ShadowPropertyName)) continue;
+
+                    hasAnyShadowMaterial = true;
+
+                    // 多材质插槽的属性绑定后缀为 [索引]
+                    string propName = i == 0
+                        ? $"material.{ShadowPropertyName}"
+                        : $"material[{i}].{ShadowPropertyName}";
+
+                    var binding = EditorCurveBinding.FloatCurve(path, renderer.GetType(), propName);
+
+                    // 两帧常量曲线，确保状态间切换稳定
+                    var curveOn = new AnimationCurve(new Keyframe(0f, 1f), new Keyframe(1f / 60f, 1f));
+                    var curveOff = new AnimationCurve(new Keyframe(0f, 0f), new Keyframe(1f / 60f, 0f));
+
+                    AnimationUtility.SetEditorCurve(clipOn, binding, curveOn);
+                    AnimationUtility.SetEditorCurve(clipOff, binding, curveOff);
+                }
+            }
+
+            return hasAnyShadowMaterial;
+        }
+
+        private static void InjectIntoAnimator(AnimatorController fx, ShadowToggleConfig config,
+            AnimationClip on, AnimationClip off)
         {
             string paramName = config.parameterName;
+            string layerName = LayerPrefix + paramName;
 
-            // 添加 Animator Parameter
             if (!fx.parameters.Any(p => p.name == paramName))
             {
                 fx.AddParameter(paramName, AnimatorControllerParameterType.Int);
             }
 
-            // 添加新 Layer
-            string layerName = "ShadowToggle_" + paramName;
+            // 克隆体上如果已有同名层（旧版插件遗留在源资产里的），先清掉，避免层越堆越多
+            var cleaned = fx.layers.Where(l => l.name != layerName).ToArray();
+            if (cleaned.Length != fx.layers.Length) fx.layers = cleaned;
+
             fx.AddLayer(layerName);
-            
+
             var layers = fx.layers;
-            var layer = layers.Last();
+            var layer = layers[layers.Length - 1];
             layer.defaultWeight = 1f;
+            layers[layers.Length - 1] = layer;
             fx.layers = layers;
 
             var sm = layer.stateMachine;
 
-            // 创建状态
             var stateOn = sm.AddState("Shadow ON", new Vector3(300, 100, 0));
             stateOn.motion = on;
 
             var stateOff = sm.AddState("Shadow OFF", new Vector3(300, 200, 0));
             stateOff.motion = off;
 
-            // 设置默认状态
             sm.defaultState = config.defaultValue == 1 ? stateOn : stateOff;
 
-            // AnyState 转换逻辑
-            var toOn = sm.AddAnyStateTransition(stateOn);
-            toOn.AddCondition(AnimatorConditionMode.Equals, 1, paramName);
-            toOn.duration = 0f;
-            toOn.canTransitionToSelf = false;
-
-            var toOff = sm.AddAnyStateTransition(stateOff);
-            toOff.AddCondition(AnimatorConditionMode.NotEqual, 1, paramName);
+            // ON <-> OFF 两态互转；不再用 AnyState + NotEqual，避免每帧重复触发
+            var toOff = stateOn.AddTransition(stateOff);
+            toOff.AddCondition(AnimatorConditionMode.Equals, 0, paramName);
+            toOff.hasExitTime = false;
+            toOff.exitTime = 0f;
             toOff.duration = 0f;
-            toOff.canTransitionToSelf = false;
+
+            var toOn = stateOff.AddTransition(stateOn);
+            toOn.AddCondition(AnimatorConditionMode.Equals, 1, paramName);
+            toOn.hasExitTime = false;
+            toOn.exitTime = 0f;
+            toOn.duration = 0f;
         }
 
-        private void InjectIntoVRCParameters(VRCAvatarDescriptor descriptor, ShadowToggleConfig config)
+        private static void InjectIntoVRCParameters(VRCAvatarDescriptor descriptor, ShadowToggleConfig config,
+            BuildContext ctx)
         {
-            if (descriptor.expressionParameters != null)
+            var source = descriptor.expressionParameters;
+
+            VRCExpressionParameters target;
+            if (source == null)
             {
-                var p = descriptor.expressionParameters;
-                if (!p.parameters.Any(x => x.name == config.parameterName))
-                {
-                    var newParams = p.parameters.ToList();
-                    newParams.Add(new VRCExpressionParameters.Parameter()
-                    {
-                        name = config.parameterName,
-                        valueType = VRCExpressionParameters.ValueType.Int,
-                        defaultValue = config.defaultValue,
-                        saved = true
-                    });
-                    p.parameters = newParams.ToArray();
-                }
+                // 没有表达式参数资产时新建一个，否则参数只在本地生效、不同步
+                target = ScriptableObject.CreateInstance<VRCExpressionParameters>();
+                target.name = "ExpressionParameters (ShadowToggle Build)";
+                target.parameters = new VRCExpressionParameters.Parameter[0];
             }
+            else
+            {
+                target = Object.Instantiate(source);
+                target.name = source.name + " (ShadowToggle Build)";
+            }
+
+            var parameters = target.parameters ?? new VRCExpressionParameters.Parameter[0];
+
+            if (!parameters.Any(x => x != null && x.name == config.parameterName))
+            {
+                int usedBits = parameters
+                    .Where(x => x != null)
+                    .Sum(x => x.valueType == VRCExpressionParameters.ValueType.Bool ? 1 : 8);
+
+                // Int 参数占 8 bit
+                if (usedBits + 8 > ExpressionParameterBudgetBits)
+                {
+                    Debug.LogWarning(
+                        $"[ShadowToggle] 表达式参数已用 {usedBits}/256 bit，再加 Int 参数 '{config.parameterName}' 会超出上限，" +
+                        "VRChat 上传时会报参数超限。请先精简其它参数。");
+                }
+
+                parameters = parameters
+                    .Concat(new[]
+                    {
+                        new VRCExpressionParameters.Parameter
+                        {
+                            name = config.parameterName,
+                            valueType = VRCExpressionParameters.ValueType.Int,
+                            defaultValue = config.defaultValue,
+                            saved = true
+                        }
+                    })
+                    .ToArray();
+
+                target.parameters = parameters;
+            }
+
+            // 挂到构建副本的 descriptor 上；源资产不受影响
+            descriptor.expressionParameters = target;
+            ctx.AssetSaver.SaveAsset(target);
         }
     }
 }

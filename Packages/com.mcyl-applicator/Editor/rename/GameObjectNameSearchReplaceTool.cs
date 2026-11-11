@@ -3,7 +3,7 @@ using UnityEditor;
 using System.Collections.Generic;
 using System.Text;
 
-public class GameObject名称搜索替换工具 : EditorWindow
+public class GameObjectNameSearchReplaceTool : EditorWindow
 {
     private GameObject 父级对象;
     private string 搜索文本 = "";
@@ -23,7 +23,7 @@ public class GameObject名称搜索替换工具 : EditorWindow
     [MenuItem("tools/游戏对象名称搜索替换")]
     public static void 显示窗口()
     {
-        GetWindow<GameObject名称搜索替换工具>("名称搜索替换");
+        GetWindow<GameObjectNameSearchReplaceTool>("名称搜索替换");
     }
 
     void OnGUI()

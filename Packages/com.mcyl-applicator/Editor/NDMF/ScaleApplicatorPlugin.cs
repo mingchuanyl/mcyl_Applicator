@@ -10,7 +10,7 @@ namespace VRCNDMFPlugins.ScaleApplicator.Editor
     public class ScaleApplicatorPlugin : Plugin<ScaleApplicatorPlugin>
     {
         public override string DisplayName => "Scale Applicator";
-        public override string QualifiedName => "com.vrcndmfplugins.scale-applicator";
+        public override string QualifiedName => "com.mcyl.applicator.scaleapplicator";
 
         protected override void Configure()
         {
@@ -29,6 +29,14 @@ namespace VRCNDMFPlugins.ScaleApplicator.Editor
                                 var obj = applicator.targetObjects[i];
                                 if (obj != null)
                                 {
+                                    // NDMF 插件只允许改动 Avatar 根节点之下的对象
+                                    if (!obj.transform.IsChildOf(ctx.AvatarRootObject.transform))
+                                    {
+                                        Debug.LogWarning(
+                                            $"[ScaleApplicator] 目标 '{obj.name}' 不在 Avatar 根节点之下，已跳过。");
+                                        continue;
+                                    }
+
                                     // 默认基准缩放为物体当前的 LocalScale
                                     Vector3 baseScale = obj.transform.localScale;
                                     

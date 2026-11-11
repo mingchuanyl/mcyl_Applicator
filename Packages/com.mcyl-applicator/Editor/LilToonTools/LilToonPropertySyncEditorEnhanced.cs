@@ -44,11 +44,36 @@ namespace LilToonTools
         // 移除标记列表
         private List<int> materialIndicesToRemove = new List<int>();
         
-        // 预设文件路径
-        private const string PRESET_FOLDER_PATH = "Assets/Script/Editor/LilToonTools/LilToonPropertyPresets";
-        
-        // 窗口数据保存路径
-        private const string WINDOW_DATA_PATH = "Assets/Script/Editor/LilToonTools/WindowData.json";
+        // 用户预设：写到工程 Assets 下，可以随工程提交；包内自带的预设只读
+        private const string USER_PRESET_FOLDER_PATH = "Assets/mcyl-applicator/LilToonPresets";
+
+        // 窗口数据：写到 Library，属于本机缓存，不污染工程目录
+        private const string WINDOW_DATA_PATH = "Library/mcyl-applicator/WindowData.json";
+
+        private static string _builtinPresetFolderPath;
+
+        // 随包发布的预设目录，从脚本自身位置推导（VPM 安装到 Library/PackageCache 时同样有效）
+        private static string BuiltinPresetFolderPath
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(_builtinPresetFolderPath)) return _builtinPresetFolderPath;
+
+                foreach (var guid in AssetDatabase.FindAssets("LilToonPropertySyncEditorEnhanced t:MonoScript"))
+                {
+                    var path = AssetDatabase.GUIDToAssetPath(guid);
+                    if (!path.EndsWith("LilToonPropertySyncEditorEnhanced.cs")) continue;
+
+                    var dir = Path.GetDirectoryName(path);
+                    if (string.IsNullOrEmpty(dir)) continue;
+
+                    _builtinPresetFolderPath = Path.Combine(dir, "LilToonPropertyPresets").Replace('\\', '/');
+                    break;
+                }
+
+                return _builtinPresetFolderPath;
+            }
+        }
         
         // 根据图片重新定义的分组（按图片顺序）
         private static readonly Dictionary<string, string[]> defaultPropertyGroups = new Dictionary<string, string[]>
@@ -557,7 +582,7 @@ namespace LilToonTools
                 }
                 
                 EditorGUILayout.Space(5);
-                EditorGUILayout.LabelField($"预设位置: {PRESET_FOLDER_PATH}", EditorStyles.miniLabel);
+                EditorGUILayout.LabelField($"预设位置: {USER_PRESET_FOLDER_PATH}", EditorStyles.miniLabel);
             }
             EditorGUILayout.EndVertical();
         }
@@ -1082,42 +1107,55 @@ namespace LilToonTools
         
         private void EnsurePresetFolderExists()
         {
-            if (!Directory.Exists(PRESET_FOLDER_PATH))
+            if (!Directory.Exists(USER_PRESET_FOLDER_PATH))
             {
-                Directory.CreateDirectory(PRESET_FOLDER_PATH);
-                Debug.Log($"创建预设文件夹: {PRESET_FOLDER_PATH}");
+                Directory.CreateDirectory(USER_PRESET_FOLDER_PATH);
+                AssetDatabase.Refresh();
+                Debug.Log($"创建预设文件夹: {USER_PRESET_FOLDER_PATH}");
+            }
+
+            var windowDataDir = Path.GetDirectoryName(WINDOW_DATA_PATH);
+            if (!string.IsNullOrEmpty(windowDataDir) && !Directory.Exists(windowDataDir))
+            {
+                Directory.CreateDirectory(windowDataDir);
             }
         }
-        
+
         private void LoadPresets()
         {
             propertyPresets.Clear();
-            
-            if (!Directory.Exists(PRESET_FOLDER_PATH))
+
+            EnsurePresetFolderExists();
+
+            // 包内自带（只读）+ 用户自建
+            foreach (var folder in new[] { BuiltinPresetFolderPath, USER_PRESET_FOLDER_PATH })
             {
-                EnsurePresetFolderExists();
-                return;
-            }
-            
-            string[] presetFiles = Directory.GetFiles(PRESET_FOLDER_PATH, "*.json");
-            foreach (string file in presetFiles)
-            {
-                try
+                if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) continue;
+
+                foreach (string file in Directory.GetFiles(folder, "*.json"))
                 {
-                    string json = File.ReadAllText(file);
-                    var preset = JsonUtility.FromJson<PropertyPreset>(json);
-                    propertyPresets.Add(preset);
-                }
-                catch (System.Exception e)
-                {
-                    Debug.LogWarning($"加载预设失败 {file}: {e.Message}");
+                    try
+                    {
+                        string json = File.ReadAllText(file);
+                        var preset = JsonUtility.FromJson<PropertyPreset>(json);
+
+                        // 跳过格式不对的 json（例如包内附带的示例数据）
+                        if (preset == null || preset.selectedProperties == null ||
+                            string.IsNullOrEmpty(preset.name)) continue;
+
+                        propertyPresets.Add(preset);
+                    }
+                    catch (System.Exception e)
+                    {
+                        Debug.LogWarning($"加载预设失败 {file}: {e.Message}");
+                    }
                 }
             }
-            
+
             propertyPresets = propertyPresets
                 .OrderByDescending(p => p.createdTime)
                 .ToList();
-            
+
             Debug.Log($"加载了 {propertyPresets.Count} 个预设");
         }
         
@@ -1162,7 +1200,7 @@ namespace LilToonTools
             
             EnsurePresetFolderExists();
             
-            string filePath = Path.Combine(PRESET_FOLDER_PATH, $"{newPresetName}.json");
+            string filePath = Path.Combine(USER_PRESET_FOLDER_PATH, $"{newPresetName}.json");
             string json = JsonUtility.ToJson(preset, true);
             File.WriteAllText(filePath, json);
             
@@ -1231,8 +1269,19 @@ namespace LilToonTools
             
             if (EditorUtility.DisplayDialog("确认删除", $"确定删除预设 '{preset.name}' 吗？", "是", "否"))
             {
-                string filePath = Path.Combine(PRESET_FOLDER_PATH, $"{preset.name}.json");
-                
+                string filePath = Path.Combine(USER_PRESET_FOLDER_PATH, $"{preset.name}.json");
+
+                if (!File.Exists(filePath) && !string.IsNullOrEmpty(BuiltinPresetFolderPath))
+                {
+                    string builtinPath = Path.Combine(BuiltinPresetFolderPath, $"{preset.name}.json");
+                    if (File.Exists(builtinPath))
+                    {
+                        EditorUtility.DisplayDialog("无法删除",
+                            $"预设 '{preset.name}' 随包发布（只读），无法删除。\n位置: {builtinPath}", "确定");
+                        return;
+                    }
+                }
+
                 if (File.Exists(filePath))
                 {
                     File.Delete(filePath);

@@ -3,7 +3,7 @@ using UnityEditor;
 using System.Collections.Generic;
 using System.Text;
 
-public class 形态键传输工具 : EditorWindow
+public class BlendShapeTransferTool : EditorWindow
 {
     private GameObject 源对象;
     private GameObject 目标对象;
@@ -69,7 +69,7 @@ public class 形态键传输工具 : EditorWindow
     [MenuItem("tools/形态键传输工具")]
     public static void 显示窗口()
     {
-        GetWindow<形态键传输工具>("形态键传输工具");
+        GetWindow<BlendShapeTransferTool>("形态键传输工具");
     }
 
     void OnGUI()
